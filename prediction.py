@@ -1,46 +1,124 @@
 """
 Traffic Demand Prediction System (SQLite Version)
-=================================================
-Custom relational node-graph approach that learns demand from:
-  - Categorical state nodes (Weather, RoadType, etc.)
-  - Cross-feature relation edges C(x,2)
-  - Spatial neighbor influence via KNN geohash graph
-  - Standard ML baselines for comparison
-
-Core model: Pure NumPy multi-layer neural network with Adam optimizer.
-
-Pipeline:
-  Phase 0: Database Initialization (CSV -> SQLite DB)
-  Phase 1: Data cleaning & feature engineering (Read from DB)
-  Phase 2: Spatial graph (KNN on geohash locations)
-  Phase 3: Relational feature graph C(x,2)
-  Phase 4: Custom graph-based relational demand model (pure NumPy NN)
-  Phase 5: PCA + gradient descent model (pure NumPy)
-  Phase 6: Standard ML baselines (Ridge, CatBoost, LightGBM, XGBoost)
-  Phase 7: Evaluation & Saving submission to SQLite table.
-"""
-
-import warnings
-warnings.filterwarnings("ignore")
-
-import numpy as np
-import pandas as pd
-from itertools import combinations
-from math import radians, sin, cos, sqrt, atan2
-import time
-import os
-import sqlite3
-
-# --- scikit-learn (only for baselines & utilities, NOT for custom models) ---
-from sklearn.linear_model import Ridge
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import r2_score
-from sklearn.neighbors import BallTree
-
-# --- boosting libraries ---
-from catboost import CatBoostRegressor, Pool
 import lightgbm as lgb
 import xgboost as xgb
+from catboost import CatBoostRegressor
+import itertools
+
+DB_PATH = "traffic_data.db"
+TRAIN_TABLE = "train_data"
+TEST_TABLE = "test_data"
+SUBMISSION_TABLE = "submission"
+
+
+def init_database(train_csv_path="train.csv", test_csv_path="test.csv", db_path=DB_PATH):
+    """
+    CSV files ko SQLite database me import karta hai.
+    """
+    print("Creating / updating SQLite database...")
+    train_df = pd.read_csv(train_csv_path)
+    test_df = pd.read_csv(test_csv_path)
+
+    with sqlite3.connect(db_path) as conn:
+        train_df.to_sql(TRAIN_TABLE, conn, if_exists="replace", index=False)
+        test_df.to_sql(TEST_TABLE, conn, if_exists="replace", index=False)
+
+    print(f"Database ready: {db_path}")
+    print(f"Tables created: {TRAIN_TABLE}, {TEST_TABLE}")
+
+
+def load_data_from_database(db_path=DB_PATH):
+    """
+    SQLite database se train aur test data load karta hai.
+    """
+    with sqlite3.connect(db_path) as conn:
+        train_df = pd.read_sql_query(f"SELECT * FROM {TRAIN_TABLE}", conn)
+        test_df = pd.read_sql_query(f"SELECT * FROM {TEST_TABLE}", conn)
+
+    return train_df, test_df
+
+
+def preprocess_data(train_df, test_df):
+    print("Starting data preprocessing...")
+
+    train_df = train_df.copy()
+    test_df = test_df.copy()
+
+    # 1. Fill missing numerical values with median
+    num_cols = ['day', 'NumberofLanes', 'Temperature']
+    for col in num_cols:
+        if col in train_df.columns:
+            median_val = train_df[col].median()
+            train_df[col] = train_df[col].fillna(median_val)
+            test_df[col] = test_df[col].fillna(median_val)
+
+    # 2. Handle geohash
+    print("Processing geohash and spatial features...")
+
+    def decode_geohash(gh):
+        if pd.isna(gh):
+            return 0.0, 0.0
+        lat, lon = pgh.decode(gh)
+        return lat, lon
+
+    train_df['lat'], train_df['lon'] = zip(*train_df['geohash'].apply(decode_geohash))
+    test_df['lat'], test_df['lon'] = zip(*test_df['geohash'].apply(decode_geohash))
+
+    # Spatial KNN demand coefficient
+    knn = KNeighborsRegressor(n_neighbors=5, weights='distance')
+    knn.fit(train_df[['lat', 'lon']], train_df['demand'])
+
+    train_df['demand_relation_coefficient_according_to_spatial_position'] = knn.predict(train_df[['lat', 'lon']])
+    test_df['demand_relation_coefficient_according_to_spatial_position'] = knn.predict(test_df[['lat', 'lon']])
+
+    # Drop geohash
+    train_df = train_df.drop(columns=['geohash'])
+    test_df = test_df.drop(columns=['geohash'])
+
+    # 3. Handle time (timestamp -> hour, minute)
+    print("Processing timestamp...")
+
+    def parse_time(ts):
+        if pd.isna(ts):
+            return 0, 0
+        parts = str(ts).split(':')
+        if len(parts) == 2:
+            return int(parts[0]), int(parts[1])
+        return 0, 0
+
+    train_df['hour'], train_df['minute'] = zip(*train_df['timestamp'].apply(parse_time))
+    test_df['hour'], test_df['minute'] = zip(*test_df['timestamp'].apply(parse_time))
+
+    # Drop timestamp
+    train_df = train_df.drop(columns=['timestamp'])
+    test_df = test_df.drop(columns=['timestamp'])
+
+    # 4. Categorical handling
+    print("Processing categorical states...")
+    cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather']
+
+    for col in cat_cols:
+        train_df[col] = train_df[col].fillna('Unknown')
+        test_df[col] = test_df[col].fillna('Unknown')
+
+        unique_states = train_df[col].unique()
+        state_map = {state: i + 1 for i, state in enumerate(unique_states)}
+        max_state = len(state_map)
+
+        train_df[col] = train_df[col].map(state_map)
+        test_df[col] = test_df[col].apply(lambda x: state_map.get(x, max_state + 1))
+
+    print("Preprocessing complete.")
+    return train_df, test_df
+
+
+class CustomGradientDescentRegressor:
+    def __init__(self, learning_rate=0.01, epochs=1000, batch_size=256):
+        self.lr = learning_rate
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.weights = None
+        self.bias = 0.0
 
 # --- geohash ---
 import pygeohash as gh
