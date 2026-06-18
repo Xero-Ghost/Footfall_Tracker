@@ -1,384 +1,278 @@
-#!/usr/bin/env python3
-import os
-import time
-import warnings
-from itertools import combinations
-
-import numpy as np
 import pandas as pd
-from scipy.optimize import minimize
-from sklearn.model_selection import KFold
-from sklearn.preprocessing import StandardScaler
+import numpy as np
+import pygeohash as pgh
+import sqlite3
+from sklearn.neighbors import KNeighborsRegressor
 from sklearn.decomposition import PCA
-from sklearn.linear_model import Ridge, RidgeCV
+from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import r2_score
-
-import catboost as cb
+from sklearn.model_selection import train_test_split
+from sklearn.linear_model import Ridge
 import lightgbm as lgb
 import xgboost as xgb
+from catboost import CatBoostRegressor
+import itertools
 
-warnings.filterwarnings("ignore")
-np.random.seed(42)
+DB_PATH = "traffic_data.db"
+TRAIN_TABLE = "train_data"
+TEST_TABLE = "test_data"
+SUBMISSION_TABLE = "submission"
 
-RANDOM_STATE = 42
-TARGET       = "demand"
 
-def _has_gpu():
-    try:
-        import subprocess
-        r = subprocess.run(["nvidia-smi"], capture_output=True, timeout=5)
-        return r.returncode == 0
-    except Exception:
-        return False
+def init_database(train_csv_path="train.csv", test_csv_path="test.csv", db_path=DB_PATH):
+    """
+    CSV files ko SQLite database me import karta hai.
+    """
+    print("Creating / updating SQLite database...")
+    train_df = pd.read_csv(train_csv_path)
+    test_df = pd.read_csv(test_csv_path)
 
-GPU = _has_gpu()
+    with sqlite3.connect(db_path) as conn:
+        train_df.to_sql(TRAIN_TABLE, conn, if_exists="replace", index=False)
+        test_df.to_sql(TEST_TABLE, conn, if_exists="replace", index=False)
 
-_BASE32 = "0123456789bcdefghjkmnpqrstuvwxyz"
-_B32    = {c: i for i, c in enumerate(_BASE32)}
+    print(f"Database ready: {db_path}")
+    print(f"Tables created: {TRAIN_TABLE}, {TEST_TABLE}")
 
-def geohash_decode(gh: str):
-    bits = []
-    for ch in gh:
-        v = _B32[ch]
-        for i in range(4, -1, -1):
-            bits.append((v >> i) & 1)
-    lon_bits, lat_bits = bits[0::2], bits[1::2]
-    def _dec(bl, lo, hi):
-        for b in bl:
-            mid = (lo + hi) / 2.0
-            if b: lo = mid
-            else: hi = mid
-        return (lo + hi) / 2.0
-    return _dec(lat_bits, -90.0, 90.0), _dec(lon_bits, -180.0, 180.0)
 
-class BaseFeatureEngineer:
-    def __init__(self):
-        self.temp_median_ = None
-        self.encoders_ = {}
-        self.gh_coords_ = {}
-        self.lag_dict_24h_ = {}
-        self.lag_dict_mean_ = {}
-        self.global_lag_mean_ = 0.0
-        self.base_features_ = []
-        
-    def fit_transform(self, df):
-        df = df.copy()
-        
-        # Learn 24h lags exclusively from Day 48
-        day48 = df[df['day'] == 48].copy()
-        day48['hour'] = day48['timestamp'].str.split(':').str[0].astype(int)
-        self.lag_dict_24h_ = day48.groupby(['geohash', 'hour'])[TARGET].mean().to_dict()
-        self.lag_dict_mean_ = day48.groupby('geohash')[TARGET].mean().to_dict()
-        self.global_lag_mean_ = day48[TARGET].mean()
-        
-        return self.transform(df, is_train=True)
+def load_data_from_database(db_path=DB_PATH):
+    """
+    SQLite database se train aur test data load karta hai.
+    """
+    with sqlite3.connect(db_path) as conn:
+        train_df = pd.read_sql_query(f"SELECT * FROM {TRAIN_TABLE}", conn)
+        test_df = pd.read_sql_query(f"SELECT * FROM {TEST_TABLE}", conn)
 
-    def transform(self, df, is_train=False):
-        df = df.copy()
-        
-        parts = df["timestamp"].str.split(":", expand=True).astype(int)
-        df["hour"]   = parts[0]
-        df["minute"] = parts[1]
-        df["minute_of_day"] = df["hour"] * 60 + df["minute"]
-        df["sin_time"] = np.sin(2 * np.pi * df["minute_of_day"] / 1440)
-        df["cos_time"] = np.cos(2 * np.pi * df["minute_of_day"] / 1440)
-        df["is_peak_hour"] = df["hour"].isin([7,8,9, 17,18,19]).astype(int)
-        
-        if is_train:
-            self.temp_median_ = df["Temperature"].median()
-        df["Temperature"] = df["Temperature"].fillna(self.temp_median_)
-        
-        cat_cols = ["RoadType", "LargeVehicles", "Landmarks", "Weather"]
-        for col in cat_cols:
-            df[col] = df[col].fillna("Unknown")
-            if is_train:
-                self.encoders_[col] = {v: i for i, v in enumerate(df[col].unique())}
-            df[f"{col}_enc"] = df[col].map(self.encoders_[col]).fillna(-1)
-            
-        for gh in df["geohash"].unique():
-            if gh not in self.gh_coords_:
-                self.gh_coords_[gh] = geohash_decode(gh)
-        coords = df["geohash"].map(self.gh_coords_)
-        df["lat"] = coords.apply(lambda c: c[0])
-        df["lon"] = coords.apply(lambda c: c[1])
-        
-        df['lag_key'] = list(zip(df['geohash'], df['hour']))
-        df['lag_24h'] = np.where(df['day'] == 49, df['lag_key'].map(self.lag_dict_24h_), np.nan)
-        df['lag_mean'] = np.where(df['day'] == 49, df['geohash'].map(self.lag_dict_mean_), np.nan)
-        
-        df['lag_24h'] = df['lag_24h'].fillna(self.global_lag_mean_)
-        df['lag_mean'] = df['lag_mean'].fillna(self.global_lag_mean_)
-        
-        # EXACTLY 16 Base Features: 14 Columns + 2 Lags
-        self.base_features_ = [
-            "day", "hour", "minute", "NumberofLanes", "Temperature",
-            "RoadType_enc", "LargeVehicles_enc", "Landmarks_enc", "Weather_enc",
-            "sin_time", "cos_time", "is_peak_hour", "lat", "lon", 
-            "lag_24h", "lag_mean"
-        ]
-        
-        return df[self.base_features_].values.astype(np.float64)
+    return train_df, test_df
 
-# ============================================================
-# Pipeline 1: Trees (Only Base Features)
-# ============================================================
-def train_catboost(X_tr, y_tr, X_vl, y_vl, iters=10000):
-    kw = dict(iterations=iters, learning_rate=0.02, depth=8,
-              bootstrap_type="Bernoulli", subsample=0.8, l2_leaf_reg=5,
-              random_seed=RANDOM_STATE, loss_function="RMSE", eval_metric="RMSE", verbose=0)
-    if GPU:
-        kw.update(task_type="GPU", devices="0")
-    m = cb.CatBoostRegressor(**kw)
-    if X_vl is not None:
-        m.fit(cb.Pool(X_tr, y_tr), eval_set=cb.Pool(X_vl, y_vl), early_stopping_rounds=300)
-        p = m.predict(X_vl)
-        return m, p
-    else:
-        m.fit(cb.Pool(X_tr, y_tr))
-        return m
 
-def train_lgbm(X_tr, y_tr, X_vl, y_vl, iters=10000):
-    kw = dict(n_estimators=iters, learning_rate=0.02, max_depth=10, num_leaves=255,
-              subsample=0.8, colsample_bytree=0.8, reg_alpha=0.5, reg_lambda=2.0,
-              random_state=RANDOM_STATE, verbose=-1, metric='rmse')
-    if GPU:
-        kw["device"] = "gpu"
-    m = lgb.LGBMRegressor(**kw)
-    if X_vl is not None:
-        m.fit(X_tr, y_tr, eval_set=[(X_vl, y_vl)],
-              callbacks=[lgb.early_stopping(300, verbose=False), lgb.log_evaluation(0)])
-        p = m.predict(X_vl)
-        return m, p
-    else:
-        m.fit(X_tr, y_tr)
-        return m
+def preprocess_data(train_df, test_df):
+    print("Starting data preprocessing...")
 
-def train_xgb(X_tr, y_tr, X_vl, y_vl, iters=10000):
-    kw = dict(n_estimators=iters, learning_rate=0.02, max_depth=8,
-              subsample=0.8, colsample_bytree=0.8, reg_alpha=0.5, reg_lambda=2.0,
-              random_state=RANDOM_STATE, verbosity=0, eval_metric='rmse')
-    if GPU:
-        kw["device"] = "cuda"
-        kw["tree_method"] = "hist"
-        
-    if X_vl is not None:
-        kw["early_stopping_rounds"] = 300
-        m = xgb.XGBRegressor(**kw)
-        m.fit(X_tr, y_tr, eval_set=[(X_vl, y_vl)], verbose=False)
-        p = m.predict(X_vl)
-        return m, p
-    else:
-        m = xgb.XGBRegressor(**kw)
-        m.fit(X_tr, y_tr)
-        return m
+    train_df = train_df.copy()
+    test_df = test_df.copy()
 
-# ============================================================
-# Pipeline 2: PCA Model
-# ============================================================
-class PCAPipeline:
-    def __init__(self, n_components=10):
-        self.scaler = StandardScaler()
-        self.pca = PCA(n_components=n_components, random_state=RANDOM_STATE)
-        self.model = RidgeCV(alphas=[0.1, 1.0, 10.0])
-        
-    def fit_predict(self, X_tr, y_tr, X_vl):
-        X_tr_scaled = self.scaler.fit_transform(X_tr)
-        X_tr_pca = self.pca.fit_transform(X_tr_scaled)
-        
-        self.model.fit(X_tr_pca, y_tr)
-        
-        X_vl_scaled = self.scaler.transform(X_vl)
-        X_vl_pca = self.pca.transform(X_vl_scaled)
-        return self.model.predict(X_vl_pca)
-        
+    # 1. Fill missing numerical values with median
+    num_cols = ['day', 'NumberofLanes', 'Temperature']
+    for col in num_cols:
+        if col in train_df.columns:
+            median_val = train_df[col].median()
+            train_df[col] = train_df[col].fillna(median_val)
+            test_df[col] = test_df[col].fillna(median_val)
+
+    # 2. Handle geohash
+    print("Processing geohash and spatial features...")
+
+    def decode_geohash(gh):
+        if pd.isna(gh):
+            return 0.0, 0.0
+        lat, lon = pgh.decode(gh)
+        return lat, lon
+
+    train_df['lat'], train_df['lon'] = zip(*train_df['geohash'].apply(decode_geohash))
+    test_df['lat'], test_df['lon'] = zip(*test_df['geohash'].apply(decode_geohash))
+
+    # Spatial KNN demand coefficient
+    knn = KNeighborsRegressor(n_neighbors=5, weights='distance')
+    knn.fit(train_df[['lat', 'lon']], train_df['demand'])
+
+    train_df['demand_relation_coefficient_according_to_spatial_position'] = knn.predict(train_df[['lat', 'lon']])
+    test_df['demand_relation_coefficient_according_to_spatial_position'] = knn.predict(test_df[['lat', 'lon']])
+
+    # Drop geohash
+    train_df = train_df.drop(columns=['geohash'])
+    test_df = test_df.drop(columns=['geohash'])
+
+    # 3. Handle time (timestamp -> hour, minute)
+    print("Processing timestamp...")
+
+    def parse_time(ts):
+        if pd.isna(ts):
+            return 0, 0
+        parts = str(ts).split(':')
+        if len(parts) == 2:
+            return int(parts[0]), int(parts[1])
+        return 0, 0
+
+    train_df['hour'], train_df['minute'] = zip(*train_df['timestamp'].apply(parse_time))
+    test_df['hour'], test_df['minute'] = zip(*test_df['timestamp'].apply(parse_time))
+
+    # Drop timestamp
+    train_df = train_df.drop(columns=['timestamp'])
+    test_df = test_df.drop(columns=['timestamp'])
+
+    # 4. Categorical handling
+    print("Processing categorical states...")
+    cat_cols = ['RoadType', 'LargeVehicles', 'Landmarks', 'Weather']
+
+    for col in cat_cols:
+        train_df[col] = train_df[col].fillna('Unknown')
+        test_df[col] = test_df[col].fillna('Unknown')
+
+        unique_states = train_df[col].unique()
+        state_map = {state: i + 1 for i, state in enumerate(unique_states)}
+        max_state = len(state_map)
+
+        train_df[col] = train_df[col].map(state_map)
+        test_df[col] = test_df[col].apply(lambda x: state_map.get(x, max_state + 1))
+
+    print("Preprocessing complete.")
+    return train_df, test_df
+
+
+class CustomGradientDescentRegressor:
+    def __init__(self, learning_rate=0.01, epochs=1000, batch_size=256):
+        self.lr = learning_rate
+        self.epochs = epochs
+        self.batch_size = batch_size
+        self.weights = None
+        self.bias = 0.0
+
     def fit(self, X, y):
-        X_scaled = self.scaler.fit_transform(X)
-        X_pca = self.pca.fit_transform(X_scaled)
-        self.model.fit(X_pca, y)
-        return self
-        
+        n_samples, n_features = X.shape
+        self.weights = np.zeros(n_features)
+        self.bias = 0.0
+
+        for epoch in range(self.epochs):
+            indices = np.random.permutation(n_samples)
+            X_shuffled = X[indices]
+            y_shuffled = y[indices]
+
+            for i in range(0, n_samples, self.batch_size):
+                X_batch = X_shuffled[i:i + self.batch_size]
+                y_batch = y_shuffled[i:i + self.batch_size]
+
+                y_pred = np.dot(X_batch, self.weights) + self.bias
+                error = y_pred - y_batch
+
+                dw = (2 / len(X_batch)) * np.dot(X_batch.T, error)
+                db = (2 / len(X_batch)) * np.sum(error)
+
+                self.weights -= self.lr * dw
+                self.bias -= self.lr * db
+
     def predict(self, X):
-        X_scaled = self.scaler.transform(X)
-        X_pca = self.pca.transform(X_scaled)
-        return self.model.predict(X_pca)
+        return np.dot(X, self.weights) + self.bias
 
-# ============================================================
-# Pipeline 3: Manual Combos Function (Correlation -> Weights)
-# ============================================================
-class ManualCombosPipeline:
-    def __init__(self, spatial_idx_lat=12, spatial_idx_lon=13):
-        # By design, lat is index 12 and lon is index 13
-        self.spatial_idx_lat = spatial_idx_lat
-        self.spatial_idx_lon = spatial_idx_lon
-        self.scaler = StandardScaler()
-        self.model = Ridge(alpha=1.0) # Mathematically optimizes weights for the prediction function
-        
-    def _create_factors(self, X):
-        # Stage 1: Base combinations (non-spatial)
-        n_features = X.shape[1]
-        base_indices = [i for i in range(n_features) if i not in [self.spatial_idx_lat, self.spatial_idx_lon]]
-        
-        factors = []
-        for i, j in combinations(base_indices, 2):
-            stage1 = X[:, i] * X[:, j]
-            # Stage 2: Multiply by Spatial Features to create geographic relation
-            factors.append(stage1 * X[:, self.spatial_idx_lat])
-            factors.append(stage1 * X[:, self.spatial_idx_lon])
-            
-        return np.column_stack(factors)
 
-    def fit_predict(self, X_tr, y_tr, X_vl):
-        F_tr = self._create_factors(X_tr)
-        F_tr_scaled = self.scaler.fit_transform(F_tr)
-        
-        # Optimize weights using training data
-        self.model.fit(F_tr_scaled, y_tr)
-        
-        F_vl = self._create_factors(X_vl)
-        F_vl_scaled = self.scaler.transform(F_vl)
-        return self.model.predict(F_vl_scaled)
-        
-    def fit(self, X, y):
-        F = self._create_factors(X)
-        F_scaled = self.scaler.fit_transform(F)
-        self.model.fit(F_scaled, y)
-        return self
-        
-    def predict(self, X):
-        F = self._create_factors(X)
-        F_scaled = self.scaler.transform(F)
-        return self.model.predict(F_scaled)
+def get_cross_features(X):
+    n_features = X.shape[1]
+    cross_X = []
+    for i, j in itertools.combinations(range(n_features), 2):
+        cross_X.append(X[:, i] * X[:, j])
+    if len(cross_X) > 0:
+        return np.column_stack([X] + cross_X)
+    return X
 
-# ============================================================
-# Meta-Ensemble Optimizer
-# ============================================================
-def optimize_meta_weights(preds_matrix, y_true):
-    def loss_func(weights):
-        ensemble_pred = np.dot(preds_matrix, weights)
-        return -r2_score(y_true, ensemble_pred)
-        
-    initial_w = np.ones(preds_matrix.shape[1]) / preds_matrix.shape[1]
-    bounds = [(0, 1)] * preds_matrix.shape[1]
-    constraints = ({'type': 'eq', 'fun': lambda w: 1 - sum(w)})
-    
-    res = minimize(loss_func, initial_w, method='SLSQP', bounds=bounds, constraints=constraints)
-    return res.x
 
-# ============================================================
-# Main Script
-# ============================================================
 def main():
-    t0 = time.time()
-    sep = "=" * 68
-    print(f"\n{sep}")
-    print("  TRAFFIC DEMAND PREDICTION — 3-Pipeline Architecture (v4)")
-    print(f"{sep}\n")
+    # Step 1: CSV to SQLite import
+    init_database("train.csv", "test.csv", DB_PATH)
 
-    base = os.path.dirname(os.path.abspath(__file__))
-    
-    print("[1/8] Loading data ...")
-    train_df = pd.read_csv(os.path.join(base, "train.csv"))
-    test_df  = pd.read_csv(os.path.join(base, "test.csv"))
-    
-    train_df['hour'] = train_df['timestamp'].str.split(':').str[0].astype(int)
-    train_df['minute'] = train_df['timestamp'].str.split(':').str[1].astype(int)
-    train_df = train_df.sort_values(by=['day', 'hour', 'minute']).reset_index(drop=True)
-    
-    y_full = train_df[TARGET].values
+    # Step 2: Load from SQLite tables
+    train_df, test_df = load_data_from_database(DB_PATH)
 
-    print("[2/8] Base Feature Extraction (Strict Isolation) ...")
-    fe = BaseFeatureEngineer()
-    X_tr_all = fe.fit_transform(train_df)
-    X_te_all = fe.transform(test_df)
-    
-    # Storage for OOF predictions (Trees, PCA, Combos)
-    n = len(train_df)
-    oof_cb, oof_lgb, oof_xgb = np.zeros(n), np.zeros(n), np.zeros(n)
-    oof_pca = np.zeros(n)
-    oof_cmb = np.zeros(n)
-    
-    kf = KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
-    
-    print(f"\n[3/8] Running K-Fold CV across 3 Independent Pipelines ...")
-    for fold, (tr_idx, vl_idx) in enumerate(kf.split(train_df), 1):
-        print(f"\n  --- FOLD {fold}/5 ---")
-        X_tr, y_tr = X_tr_all[tr_idx], y_full[tr_idx]
-        X_vl, y_vl = X_tr_all[vl_idx], y_full[vl_idx]
-        
-        # 1. Tree Models
-        _, p_cb = train_catboost(X_tr, y_tr, X_vl, y_vl)
-        _, p_lgb = train_lgbm(X_tr, y_tr, X_vl, y_vl)
-        _, p_xgb = train_xgb(X_tr, y_tr, X_vl, y_vl)
-        oof_cb[vl_idx], oof_lgb[vl_idx], oof_xgb[vl_idx] = p_cb, p_lgb, p_xgb
-        
-        print(f"    CatBoost : R² = {r2_score(y_vl, p_cb):.5f}")
-        print(f"    LightGBM : R² = {r2_score(y_vl, p_lgb):.5f}")
-        print(f"    XGBoost  : R² = {r2_score(y_vl, p_xgb):.5f}")
-        
-        # 2. PCA Model
-        pca_pipe = PCAPipeline(n_components=10)
-        p_pca = pca_pipe.fit_predict(X_tr, y_tr, X_vl)
-        oof_pca[vl_idx] = p_pca
-        print(f"    PCA Model: R² = {r2_score(y_vl, p_pca):.5f}")
-        
-        # 3. Manual Combos Model
-        cmb_pipe = ManualCombosPipeline(spatial_idx_lat=12, spatial_idx_lon=13)
-        p_cmb = cmb_pipe.fit_predict(X_tr, y_tr, X_vl)
-        oof_cmb[vl_idx] = p_cmb
-        print(f"    Combos   : R² = {r2_score(y_vl, p_cmb):.5f}")
+    # Step 3: Preprocess
+    cleaned_train, cleaned_test = preprocess_data(train_df, test_df)
 
-    print(f"\n{sep}")
-    print("  OUT-OF-FOLD CV PERFORMANCE (3 Separate Approaches)")
-    print(sep)
-    print(f"  Trees (Blended) CV R² : {r2_score(y_full, (oof_cb + oof_lgb + oof_xgb)/3):.5f}")
-    print(f"  PCA Model       CV R² : {r2_score(y_full, oof_pca):.5f}")
-    print(f"  Combos Model    CV R² : {r2_score(y_full, oof_cmb):.5f}")
+    # Prepare features and target
+    features = [c for c in cleaned_train.columns if c not in ['Index', 'demand']]
+    X = cleaned_train[features].values
+    y = cleaned_train['demand'].values
+    X_test_final = cleaned_test[features].values
 
-    print("\n[4/8] Optimizing Meta-Ensemble Weights ...")
-    # Optimize trees first internally
-    w_trees = optimize_meta_weights(np.column_stack([oof_cb, oof_lgb, oof_xgb]), y_full)
-    oof_trees_opt = oof_cb*w_trees[0] + oof_lgb*w_trees[1] + oof_xgb*w_trees[2]
-    
-    # Meta optimize the 3 pipelines
-    w_meta = optimize_meta_weights(np.column_stack([oof_trees_opt, oof_pca, oof_cmb]), y_full)
-    print(f"      Tree Blend Weights: CB:{w_trees[0]:.2f} LGB:{w_trees[1]:.2f} XGB:{w_trees[2]:.2f}")
-    print(f"      Pipeline Weights  : Trees:{w_meta[0]:.3f} PCA:{w_meta[1]:.3f} Combos:{w_meta[2]:.3f}")
-    
-    ens_oof = (oof_trees_opt * w_meta[0]) + (oof_pca * w_meta[1]) + (oof_cmb * w_meta[2])
-    print(f"      Meta-Ensemble R²  : {r2_score(y_full, ens_oof):.5f} ★ BEST")
+    # Standardize data for neural/GD approaches
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+    X_test_scaled = scaler.transform(X_test_final)
 
-    print("\n[5/8] Retraining Tree Pipeline on FULL dataset ...")
-    m_cb = train_catboost(X_tr_all, y_full, None, None, iters=8000)
-    m_lgb = train_lgbm(X_tr_all, y_full, None, None, iters=3000)
-    m_xgb = train_xgb(X_tr_all, y_full, None, None, iters=4000)
+    # Same split indices for all representations
+    indices = np.arange(len(X_scaled))
+    train_idx, val_idx = train_test_split(indices, test_size=0.2, random_state=42)
 
-    print("[6/8] Retraining PCA Pipeline on FULL dataset ...")
-    pca_pipe = PCAPipeline(n_components=10)
-    pca_pipe.fit(X_tr_all, y_full)
+    X_train = X_scaled[train_idx]
+    X_val = X_scaled[val_idx]
+    X_train_raw = X[train_idx]
+    X_val_raw = X[val_idx]
+    y_train = y[train_idx]
+    y_val = y[val_idx]
 
-    print("[7/8] Retraining Combos Pipeline on FULL dataset ...")
-    cmb_pipe = ManualCombosPipeline(spatial_idx_lat=12, spatial_idx_lon=13)
-    cmb_pipe.fit(X_tr_all, y_full)
+    results = {}
 
-    print("\n[8/8] Predicting Test Data and Applying Meta-Ensemble ...")
-    t_p_cb = m_cb.predict(X_te_all)
-    t_p_lgb = m_lgb.predict(X_te_all)
-    t_p_xgb = m_xgb.predict(X_te_all)
-    
-    t_p_trees = t_p_cb*w_trees[0] + t_p_lgb*w_trees[1] + t_p_xgb*w_trees[2]
-    t_p_pca = pca_pipe.predict(X_te_all)
-    t_p_cmb = cmb_pipe.predict(X_te_all)
-    
-    test_pred = (t_p_trees * w_meta[0]) + (t_p_pca * w_meta[1]) + (t_p_cmb * w_meta[2])
-    test_pred = np.clip(test_pred, 0.0, 1.0)
-    
-    sub = pd.DataFrame({"Index": test_df["Index"], "demand": test_pred})
-    sub_path = os.path.join(base, "submission.csv")
-    sub.to_csv(sub_path, index=False)
+    print("\n--- Training Models ---")
 
-    print(f"      Saved {sub_path}")
-    print(f"\n  Total Runtime: {time.time() - t0:.1f}s")
-    print(f"{sep}\n  DONE\n{sep}")
+    # Model 1: Ridge Regression
+    ridge = Ridge(alpha=1.0)
+    ridge.fit(X_train, y_train)
+    r2_ridge = r2_score(y_val, ridge.predict(X_val))
+    results['Ridge'] = r2_ridge
+    print(f"Ridge Regression R2: {r2_ridge:.4f}")
+
+    # Model 2: LightGBM
+    lgb_model = lgb.LGBMRegressor(n_estimators=200, random_state=42, verbose=-1)
+    lgb_model.fit(X_train_raw, y_train)
+    r2_lgb = r2_score(y_val, lgb_model.predict(X_val_raw))
+    results['LightGBM'] = r2_lgb
+    print(f"LightGBM R2: {r2_lgb:.4f}")
+
+    # Model 3: XGBoost
+    xgb_model = xgb.XGBRegressor(n_estimators=200, random_state=42, n_jobs=-1)
+    xgb_model.fit(X_train_raw, y_train)
+    r2_xgb = r2_score(y_val, xgb_model.predict(X_val_raw))
+    results['XGBoost'] = r2_xgb
+    print(f"XGBoost R2: {r2_xgb:.4f}")
+
+    # Model 4: CatBoost
+    cat_model = CatBoostRegressor(iterations=200, random_seed=42, verbose=0)
+    cat_model.fit(X_train_raw, y_train)
+    r2_cat = r2_score(y_val, cat_model.predict(X_val_raw))
+    results['CatBoost'] = r2_cat
+    print(f"CatBoost R2: {r2_cat:.4f}")
+
+    # Model 5: PCA with Gradient Descent
+    print("Training PCA Gradient Descent Model...")
+    pca = PCA(n_components=0.95)
+    X_train_pca = pca.fit_transform(X_train)
+    X_val_pca = pca.transform(X_val)
+
+    pca_gd_model = CustomGradientDescentRegressor(learning_rate=0.01, epochs=200, batch_size=256)
+    pca_gd_model.fit(X_train_pca, y_train)
+    r2_pca = r2_score(y_val, pca_gd_model.predict(X_val_pca))
+    results['PCA_GD'] = r2_pca
+    print(f"PCA GD R2: {r2_pca:.4f}")
+
+    # Model 6: Custom Graph-based Relational Model
+    print("Training Custom Relational Graph Model...")
+    X_train_cross = get_cross_features(X_train)
+    X_val_cross = get_cross_features(X_val)
+
+    custom_graph_model = CustomGradientDescentRegressor(learning_rate=0.005, epochs=300, batch_size=256)
+    custom_graph_model.fit(X_train_cross, y_train)
+    r2_graph = r2_score(y_val, custom_graph_model.predict(X_val_cross))
+    results['Custom_Relational_Graph'] = r2_graph
+    print(f"Custom Relational Graph R2: {r2_graph:.4f}")
+
+    print("\n--- Summary of Results ---")
+    for name, r2 in sorted(results.items(), key=lambda x: x[1], reverse=True):
+        print(f"{name}: {r2:.4f}")
+
+    # Prediction on test set
+    print("\nGenerating predictions with Custom Relational Graph model...")
+    X_test_cross = get_cross_features(X_test_scaled)
+    test_preds = custom_graph_model.predict(X_test_cross)
+
+    submission = pd.DataFrame({
+        'Index': cleaned_test['Index'] if 'Index' in cleaned_test.columns else range(len(test_preds)),
+        'demand': test_preds
+    })
+
+    # Save submission into SQLite table instead of CSV
+    with sqlite3.connect(DB_PATH) as conn:
+        submission.to_sql(SUBMISSION_TABLE, conn, if_exists="replace", index=False)
+
+    print(f"Predictions saved to SQLite table '{SUBMISSION_TABLE}' successfully.")
+    print(f"Database file: {DB_PATH}")
+
 
 if __name__ == "__main__":
     main()
