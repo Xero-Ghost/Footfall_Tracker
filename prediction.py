@@ -1,6 +1,6 @@
 """
-Traffic Demand Prediction System
-=================================
+Traffic Demand Prediction System (SQLite Version)
+=================================================
 Custom relational node-graph approach that learns demand from:
   - Categorical state nodes (Weather, RoadType, etc.)
   - Cross-feature relation edges C(x,2)
@@ -10,13 +10,14 @@ Custom relational node-graph approach that learns demand from:
 Core model: Pure NumPy multi-layer neural network with Adam optimizer.
 
 Pipeline:
-  Phase 1: Data cleaning & feature engineering
+  Phase 0: Database Initialization (CSV -> SQLite DB)
+  Phase 1: Data cleaning & feature engineering (Read from DB)
   Phase 2: Spatial graph (KNN on geohash locations)
   Phase 3: Relational feature graph C(x,2)
   Phase 4: Custom graph-based relational demand model (pure NumPy NN)
   Phase 5: PCA + gradient descent model (pure NumPy)
   Phase 6: Standard ML baselines (Ridge, CatBoost, LightGBM, XGBoost)
-  Phase 7: Evaluation (R2 comparison) & submission.csv
+  Phase 7: Evaluation & Saving submission to SQLite table.
 """
 
 import warnings
@@ -28,6 +29,7 @@ from itertools import combinations
 from math import radians, sin, cos, sqrt, atan2
 import time
 import os
+import sqlite3
 
 # --- scikit-learn (only for baselines & utilities, NOT for custom models) ---
 from sklearn.linear_model import Ridge
@@ -47,11 +49,11 @@ import pygeohash as gh
 # CONFIGURATION
 # ===========================================================================
 DATA_DIR = "."
-TRAIN_FILE = os.path.join(DATA_DIR, "train.csv")
-TEST_FILE = os.path.join(DATA_DIR, "test.csv")
-CLEANED_TRAIN_FILE = os.path.join(DATA_DIR, "data_cleaned_train.csv")
-CLEANED_TEST_FILE = os.path.join(DATA_DIR, "data_cleaned_test.csv")
-SUBMISSION_FILE = os.path.join(DATA_DIR, "submission.csv")
+DB_FILE = os.path.join(DATA_DIR, "traffic_system.db")
+
+# Path to the source CSVs (used only once to populate the DB)
+TRAIN_CSV = os.path.join(DATA_DIR, "train.csv")
+TEST_CSV = os.path.join(DATA_DIR, "test.csv")
 
 SPATIAL_K = 5          # K nearest neighbours for spatial graph
 VAL_FRACTION = 0.2     # validation split ratio
@@ -62,6 +64,32 @@ PCA_VARIANCE_THRESHOLD = 0.995
 
 np.random.seed(RANDOM_SEED)
 
+# ===========================================================================
+# DATABASE INITIALIZATION
+# ===========================================================================
+def setup_database():
+    """Reads the CSV files once and creates SQLite tables for them."""
+    print("=" * 70)
+    print("PHASE 0 -- DATABASE INITIALIZATION")
+    print("=" * 70)
+
+    conn = sqlite3.connect(DB_FILE)
+
+    if os.path.exists(TRAIN_CSV):
+        train_df = pd.read_csv(TRAIN_CSV)
+        train_df.to_sql("train_data", conn, if_exists="replace", index=False)
+        print(f"  [DB] Loaded {TRAIN_CSV} into table 'train_data'")
+    else:
+        print(f"  [WARNING] {TRAIN_CSV} not found! Hoping 'train_data' table already exists in DB.")
+
+    if os.path.exists(TEST_CSV):
+        test_df = pd.read_csv(TEST_CSV)
+        test_df.to_sql("test_data", conn, if_exists="replace", index=False)
+        print(f"  [DB] Loaded {TEST_CSV} into table 'test_data'")
+    else:
+        print(f"  [WARNING] {TEST_CSV} not found! Hoping 'test_data' table already exists in DB.")
+
+    conn.close()
 
 # ===========================================================================
 # PURE NUMPY UTILITIES (no sklearn dependency)
@@ -133,13 +161,18 @@ class NumpyPCA:
 # PHASE 1 -- DATA CLEANING & FEATURE ENGINEERING
 # ===========================================================================
 def load_data():
-    """Load raw train and test CSVs."""
+    """Load train and test data directly from the SQLite database."""
+    print()
     print("=" * 70)
     print("PHASE 1 -- DATA CLEANING & FEATURE ENGINEERING")
     print("=" * 70)
-    train = pd.read_csv(TRAIN_FILE)
-    test = pd.read_csv(TEST_FILE)
-    print(f"  Loaded train: {train.shape}, test: {test.shape}")
+
+    conn = sqlite3.connect(DB_FILE)
+    train = pd.read_sql_query("SELECT * FROM train_data", conn)
+    test = pd.read_sql_query("SELECT * FROM test_data", conn)
+    conn.close()
+
+    print(f"  Loaded train from DB: {train.shape}, test: {test.shape}")
     return train, test
 
 
@@ -306,10 +339,14 @@ def run_data_cleaning():
             if col in df.columns:
                 df.drop(columns=[col], inplace=True)
 
-    train.to_csv(CLEANED_TRAIN_FILE, index=False)
-    test.to_csv(CLEANED_TEST_FILE, index=False)
-    print(f"\n  Saved: {CLEANED_TRAIN_FILE} {train.shape}")
-    print(f"  Saved: {CLEANED_TEST_FILE} {test.shape}")
+    # Save cleaned data to database tables instead of CSV files
+    conn = sqlite3.connect(DB_FILE)
+    train.to_sql("cleaned_train_data", conn, if_exists="replace", index=False)
+    test.to_sql("cleaned_test_data", conn, if_exists="replace", index=False)
+    conn.close()
+
+    print(f"\n  Saved to DB table 'cleaned_train_data': {train.shape}")
+    print(f"  Saved to DB table 'cleaned_test_data': {test.shape}")
     print(f"  Train columns: {list(train.columns)}")
     print(f"  Test columns:  {list(test.columns)}")
 
@@ -778,7 +815,7 @@ def train_xgboost(X_train, y_train, X_val, y_val, use_gpu=False):
 
 
 # ===========================================================================
-# PHASE 7 -- EVALUATION & SUBMISSION
+# PHASE 7 -- EVALUATION & SUBMISSION TO DB
 # ===========================================================================
 def print_comparison_table(results):
     """Print a formatted R2 comparison table."""
@@ -796,11 +833,13 @@ def print_comparison_table(results):
     return sorted_results[0]
 
 
-def save_submission(test_index, predictions, filename=SUBMISSION_FILE):
-    """Save predictions in submission format."""
+def save_submission_to_db(test_index, predictions, table_name="submission"):
+    """Save predictions in submission format directly to SQLite Database table."""
+    conn = sqlite3.connect(DB_FILE)
     sub = pd.DataFrame({"Index": test_index, "demand": predictions})
-    sub.to_csv(filename, index=False)
-    print(f"\n  Submission saved: {filename} ({len(sub)} rows)")
+    sub.to_sql(table_name, conn, if_exists="replace", index=False)
+    conn.close()
+    print(f"\n  Submission saved to DB table: '{table_name}' ({len(sub)} rows)")
 
 
 # ===========================================================================
@@ -808,6 +847,9 @@ def save_submission(test_index, predictions, filename=SUBMISSION_FILE):
 # ===========================================================================
 def main():
     t0 = time.time()
+
+    # -- Phase 0: Initialize database (Dump CSVs into DB if available) --
+    setup_database()
 
     # -- Phase 1 + 2: Clean data and build spatial graph --
     train, test, state_maps = run_data_cleaning()
@@ -923,7 +965,7 @@ def main():
     results["XGBoost"] = xgb_r2
 
     # ==================================================================
-    # Phase 7: Comparison & Submission
+    # Phase 7: Comparison & Submission to Database
     # ==================================================================
     best_name, best_r2 = print_comparison_table(results)
 
@@ -940,17 +982,16 @@ def main():
     for name in predictions:
         predictions[name] = np.clip(predictions[name], 0, 1)
 
-    # Save best model's submission
+    # Save best model's submission to DB
     print(f"\n  Best model: {best_name} (R2={best_r2:.6f})")
-    save_submission(test_index, predictions[best_name])
+    save_submission_to_db(test_index, predictions[best_name], table_name="submission")
 
-    # Also save custom relational model's submission separately
-    save_submission(
+    # Also save custom relational model's submission to DB separately
+    save_submission_to_db(
         test_index,
         predictions["Custom Relational Graph NN (Pure NumPy)"],
-        os.path.join(DATA_DIR, "submission_custom_relational.csv"),
+        table_name="submission_custom_relational"
     )
-    print(f"  Custom relational model submission also saved.")
 
     elapsed = time.time() - t0
     print()
